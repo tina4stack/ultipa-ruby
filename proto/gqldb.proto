@@ -119,4 +119,5 @@ service SessionService {
 
 service QueryService {
   rpc Gql (GqlRequest) returns (GqlResponse);
+  rpc GqlStream (GqlRequest) returns (stream GqlResponse);
 }

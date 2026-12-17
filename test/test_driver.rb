@@ -121,8 +121,9 @@ def test_map_decode(db)
   assert(lc0.is_a?(Hash) && lc0.key?("label") && lc0.key?("count") && lc0.key?("type"),
          "labelCounts entry has label/count/type #{lc0.inspect}")
 
-  known = label_counts.find { |e| %w[Person Company].include?(e["label"]) }
-  assert(!known.nil?, "a known label (Person/Company) present in #{label_counts.map { |e| e["label"] }.inspect}")
+  # the node-decode test has inserted VIZ_LABEL nodes by now, so no seeded data needed
+  known = label_counts.find { |e| e["label"] == VIZ_LABEL }
+  assert(!known.nil?, "the #{VIZ_LABEL} label present in #{label_counts.map { |e| e["label"] }.inspect}")
   assert(known["count"].is_a?(Numeric), "known label count is numeric #{known.inspect}")
 
   edge_patterns = cell["edgePatterns"]
@@ -187,9 +188,11 @@ end
 
 def test_path_decode(db)
   # A PropertyType PATH cell: nodeCount, (len + nodeData)..., edgeCount, (len + edgeData)...
-  r = db.query("MATCH p = (n:Person)-[e:KNOWS]->(m) RETURN p LIMIT 1")
+  # its own two nodes and edge under the test label, so it needs no seeded data
+  db.execute("INSERT (:#{LABEL} {name: 'P1'})-[:KNOWS]->(:#{LABEL} {name: 'P2'})")
+  r = db.query("MATCH p = (n:#{LABEL})-[e:KNOWS]->(m:#{LABEL}) RETURN p LIMIT 1")
   p = r.rows[0] && r.rows[0][0]
-  assert(!p.nil?, "at least one Person-KNOWS path present")
+  assert(!p.nil?, "the inserted #{LABEL}-KNOWS path is found")
   assert(p.is_a?(Hash) && p["_kind"] == "path", "path _kind #{p.inspect}")
   assert(p["nodes"].length == 2 && p["edges"].length == 1,
          "path has 2 nodes + 1 edge, got #{p["nodes"].length}/#{p["edges"].length}")
@@ -222,6 +225,25 @@ def test_write_fails_loud(db)
     assert(!e.message.to_s.empty?, "error carries a message")
   end
   puts "PASS write-fails-loud"
+end
+
+def test_large_read(db)
+  # 6.3.x refuses a result this size on the plain Gql call ("result set too large,
+  # use streaming API"); query reads it through GqlStream instead, and stream
+  # yields it a batch at a time.
+  n = 25_000
+  gql = "UNWIND range(1, #{n}) AS x RETURN x"
+  r = db.query(gql)
+  assert(r.length == n && r.row_count == n && r.rows[0] == [1] && r.rows[-1] == [n],
+         "query #{r.length} rows, first #{r.rows[0].inspect}, last #{r.rows[-1].inspect}")
+  seen = 0
+  last = nil
+  db.stream(gql) { |row| seen += 1; last = row }
+  assert(seen == n && last == { "x" => n }, "stream block #{seen} rows, last #{last.inspect}")
+  first = db.stream(gql).first(3) # an early stop must leave the connection usable
+  assert(first.map { |h| h["x"] } == [1, 2, 3], "stream enumerator first(3) #{first.inspect}")
+  assert(db.query("RETURN 1 AS n").scalar == 1, "connection usable after an early stop")
+  puts "PASS large-read        (#{n} rows by query and by stream, early stop clean)"
 end
 
 def test_connect_timeout
@@ -258,6 +280,7 @@ begin
   test_path_decode(db)
   test_blob_image_roundtrip(db)
   test_write_fails_loud(db)
+  test_large_read(db)
 ensure
   cleanup(db)
   cleanup_viz(db)

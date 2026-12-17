@@ -18,6 +18,11 @@ Edition**. Every value type documented here decodes exactly as Ultipa's own SDK 
   which is how some protobuf runtimes surface a uint64 — yields
   `invalid session ID`.)
 - `QueryService.Gql(GqlRequest)` → `GqlResponse`.
+- `QueryService.GqlStream(GqlRequest)` → stream of `GqlResponse`, one per server
+  batch (`-batch-size`, 100 rows by default), the last with `has_more = false`.
+  gqldb 6.3 refuses a result too big for one response on `Gql` with
+  `result set too large, use streaming API (GqlStream)`; drivers read it here.
+  Verified live on 6.3.3 and 6.3.9.
 
 ```
 GqlRequest  { string gql; string graph_name; map/parameters; uint64 session_id;

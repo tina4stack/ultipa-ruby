@@ -4,7 +4,10 @@ require "socket"
 require "openssl"
 require "http/2"
 
-# Minimal gRPC-over-HTTP/2 client for this driver's 2 unary RPCs.
+require_relative "version"
+
+# Minimal gRPC-over-HTTP/2 client for this driver's RPCs: unary Login/Gql and
+# the server-streaming GqlStream.
 #
 # We ride the pure-Ruby `http-2` gem (no C extensions, no google-protobuf
 # transitive dep) and wrap it in the gRPC framing convention:
@@ -16,8 +19,8 @@ require "http/2"
 # The response comes back the same way, with the RPC outcome in HTTP/2
 # trailers as `grpc-status: N` and optionally `grpc-message: text`.
 #
-# Only unary_unary is supported - streaming RPCs (server/client/bidi) are not
-# used by gqldb's Login/Gql surface. Adding them is a self-contained extension.
+# A server-streaming response is the same thing with several frames in the
+# body, one per message. Client and bidi streaming are not used by gqldb.
 
 module Tina4Ultipa
   module GrpcClient
@@ -102,11 +105,39 @@ module Tina4Ultipa
         self
       end
 
+      def close
+        return if @closed
+
+        @closed = true
+        @socket&.close rescue nil
+        @socket = nil
+        @client = nil
+      end
+
       # unary(method, payload_bytes, metadata:, timeout:) -> response payload bytes
       #
       # Raises RpcError on non-OK grpc-status, ConnectTimeout on connect/read
       # deadline overrun.
       def unary(method, payload, metadata: {}, timeout: nil)
+        messages = []
+        call(method, payload, metadata, timeout) { |msg| messages << msg }
+        raise RpcError.new(2, "no response message") if messages.empty?
+
+        messages.first
+      end
+
+      # server_stream(method, payload_bytes, metadata:, timeout:) { |bytes| ... }
+      #
+      # Yields each response message's payload bytes as it arrives. The timeout
+      # covers the whole call. Raises like #unary. If the block breaks out early
+      # the stream is cancelled so the connection stays usable.
+      def server_stream(method, payload, metadata: {}, timeout: nil, &block)
+        call(method, payload, metadata, timeout, &block)
+      end
+
+      private
+
+      def call(method, payload, metadata, timeout)
         connect
         deadline = timeout ? monotonic + timeout.to_f : nil
 
@@ -117,7 +148,7 @@ module Tina4Ultipa
           ":authority" => "#{@host}:#{@port}",
           "content-type" => "application/grpc+proto",
           "te" => "trailers",
-          "user-agent" => "tina4-ultipa-ruby/0.2 http-2",
+          "user-agent" => "tina4-ultipa-ruby/#{Tina4Ultipa::VERSION} http-2",
         }
         metadata.each { |k, v| headers[k.to_s.downcase] = v.to_s }
 
@@ -144,7 +175,14 @@ module Tina4Ultipa
         stream.headers(headers, end_stream: false)
         stream.data(frame_encode(payload), end_stream: true)
 
-        drain_until(deadline) { stream_closed }
+        # Hand each complete message to the caller as soon as it is in, outside
+        # the http-2 callbacks so the caller may take its time.
+        drain_until(deadline) do
+          while (msg = take_frame(resp_body))
+            yield msg
+          end
+          stream_closed
+        end
 
         if rst_reason
           raise RpcError.new(2, "stream reset (#{rst_reason})")
@@ -157,20 +195,22 @@ module Tina4Ultipa
         unless resp_status.zero?
           raise RpcError.new(resp_status, resp_message || "")
         end
+        unless resp_body.empty?
+          raise RpcError.new(2, "truncated gRPC frame (#{resp_body.bytesize} bytes left)")
+        end
 
-        frame_decode(resp_body)
+        nil
+      ensure
+        # The caller stopped early (break, exception): tell the server to stop
+        # sending, so this stream's data does not pile up on the connection.
+        if stream && !stream_closed
+          begin
+            stream.cancel
+          rescue StandardError
+            # best effort - the connection may already be gone
+          end
+        end
       end
-
-      def close
-        return if @closed
-
-        @closed = true
-        @socket&.close rescue nil
-        @socket = nil
-        @client = nil
-      end
-
-      private
 
       def monotonic
         Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -208,18 +248,17 @@ module Tina4Ultipa
         "\x00".b + [payload.bytesize].pack("N") + payload.b
       end
 
-      # Decode ONE gRPC frame. Unary responses ship exactly one frame; if the
-      # server ever streams multiple frames back, extend this to loop.
-      def frame_decode(bytes)
-        raise RpcError.new(2, "short gRPC frame (#{bytes.bytesize} bytes)") if bytes.bytesize < 5
+      # Take ONE complete gRPC frame off the front of the buffer and return its
+      # payload, or nil while the frame is still incomplete.
+      def take_frame(buf)
+        return nil if buf.bytesize < 5
 
-        _flag = bytes.getbyte(0)
-        len = bytes.byteslice(1, 4).unpack1("N")
-        if bytes.bytesize < 5 + len
-          raise RpcError.new(2, "truncated gRPC frame (want #{5 + len}, got #{bytes.bytesize})")
-        end
+        len = buf.byteslice(1, 4).unpack1("N")
+        return nil if buf.bytesize < 5 + len
 
-        bytes.byteslice(5, len).b
+        msg = buf.byteslice(5, len).b
+        buf.replace(buf.byteslice(5 + len, buf.bytesize - 5 - len) || "".b)
+        msg
       end
     end
   end

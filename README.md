@@ -115,6 +115,19 @@ and return a `Tina4Ultipa::Result`:
 `Result` is `Enumerable` and yields each row as a hash, so `each`, `map` and
 `select` work directly on a result.
 
+**Large results.** gqldb 6.3 refuses a result too big for one response on the plain
+call ("result set too large, use streaming API"). `query` then reads it through
+`QueryService.GqlStream` and joins the batches, so a whole-graph read just works;
+a write is never run twice. To work through a large result without holding it all,
+use `stream`, which yields rows as hashes a server batch at a time (or returns an
+`Enumerator` without a block):
+
+```ruby
+db.stream("MATCH (a)-[e]->(b) RETURN e") do |row|
+  # ...
+end
+```
+
 Errors: a bad statement raises `Tina4Ultipa::Error`; an unreachable host raises
 `Tina4Ultipa::ConnectError` within `connect_timeout`, naming host, port and elapsed time.
 
